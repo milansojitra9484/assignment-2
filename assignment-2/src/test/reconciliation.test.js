@@ -1,10 +1,21 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
+import { api, mockControl } from '../api/mockApi.js'
 import {
   autoMatch,
   parseStatement,
   reconcile,
   selectNewLines,
 } from '../reconciliation.js'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const EXTERNAL_STATEMENTS_DIR = path.resolve(__dirname, '../../../statements')
+const FIXTURES_DIR = path.resolve(__dirname, './fixtures')
+const STATEMENTS_DIR = fs.existsSync(EXTERNAL_STATEMENTS_DIR)
+  ? EXTERNAL_STATEMENTS_DIR
+  : FIXTURES_DIR
 
 const DETAILED_SAMPLE = [
   'Northwind Bank Ltd.',
@@ -301,5 +312,91 @@ describe('reconcile', () => {
       bankBalance: '1400.00',
       difference: '50.00',
     })
+  })
+})
+
+describe('provided statement files & mockApi integration', () => {
+  it('parses all three provided CSV statements with exact chaining balances', () => {
+    const detailed = parseStatement(
+      fs.readFileSync(path.join(STATEMENTS_DIR, 'northwind-2026-04-detailed.csv'), 'utf8'),
+    )
+    const compact = parseStatement(
+      fs.readFileSync(path.join(STATEMENTS_DIR, 'northwind-2026-04-25-to-05-31-compact.csv'), 'utf8'),
+    )
+    const legacy = parseStatement(
+      fs.readFileSync(path.join(STATEMENTS_DIR, 'northwind-2026-06-legacy.csv'), 'utf8'),
+    )
+
+    expect(detailed.format).toBe('detailed')
+    expect(detailed.isBalanced).toBe(true)
+    expect(detailed.difference).toBe('0.00')
+    expect(detailed.openingBalance).toBe('245000.00')
+    expect(detailed.closingBalance).toBe('645726.88')
+    expect(detailed.lines).toHaveLength(46)
+    expect(detailed.errors).toEqual([])
+
+    expect(compact.format).toBe('compact')
+    expect(compact.isBalanced).toBe(true)
+    expect(compact.difference).toBe('0.00')
+    expect(compact.openingBalance).toBe('688668.92')
+    expect(compact.closingBalance).toBe('1418572.45')
+    expect(compact.lines).toHaveLength(51)
+    expect(compact.errors).toEqual([])
+
+    expect(legacy.format).toBe('legacy')
+    expect(legacy.isBalanced).toBe(true)
+    expect(legacy.difference).toBe('0.00')
+    expect(legacy.openingBalance).toBe('1418572.45')
+    expect(legacy.closingBalance).toBe('2040394.24')
+    expect(legacy.lines).toHaveLength(43)
+    expect(legacy.errors).toEqual([])
+  })
+
+  it('deduplicates overlapping detailed -> compact lines and auto-matches against mockApi book entries', async () => {
+    mockControl.reset()
+    mockControl.setAllLatency(0)
+
+    const detailed = parseStatement(
+      fs.readFileSync(path.join(STATEMENTS_DIR, 'northwind-2026-04-detailed.csv'), 'utf8'),
+    )
+    const compact = parseStatement(
+      fs.readFileSync(path.join(STATEMENTS_DIR, 'northwind-2026-04-25-to-05-31-compact.csv'), 'utf8'),
+    )
+    const legacy = parseStatement(
+      fs.readFileSync(path.join(STATEMENTS_DIR, 'northwind-2026-06-legacy.csv'), 'utf8'),
+    )
+
+    const newFromCompact = selectNewLines(detailed.lines, compact.lines)
+    expect(newFromCompact.every(l => l.date >= '2026-05-01')).toBe(true)
+    expect(newFromCompact).toHaveLength(41)
+
+    const allIncoming = [...detailed.lines, ...newFromCompact, ...legacy.lines]
+    const bankLines = allIncoming.map((line, i) => ({
+      id: `BL-${String(i + 1).padStart(5, '0')}`,
+      ...line,
+    }))
+
+    const bookEntries = []
+    let cursor = null
+    do {
+      const page = await api.listBookEntries({ cursor, limit: 50 })
+      bookEntries.push(...page.entries)
+      cursor = page.nextCursor
+    } while (cursor)
+
+    expect(bookEntries).toHaveLength(134)
+
+    const proposals = autoMatch(bankLines, bookEntries)
+    const matchedLineIds = proposals.map(p => p.bankLineId)
+    const matchedEntryIds = proposals.map(p => p.bookEntryId)
+
+    // Strict 1-to-1 uniqueness
+    expect(new Set(matchedLineIds).size).toBe(proposals.length)
+    expect(new Set(matchedEntryIds).size).toBe(proposals.length)
+
+    // Never matches cancelled BE-0021, draft BE-0129, or mismatched cheque BE-0122 (461 vs 460)
+    expect(matchedEntryIds).not.toContain('BE-0021')
+    expect(matchedEntryIds).not.toContain('BE-0129')
+    expect(matchedEntryIds).not.toContain('BE-0122')
   })
 })
